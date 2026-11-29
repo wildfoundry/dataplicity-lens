@@ -29,6 +29,28 @@ struct State {
     #[serde(default)]
     syslog_token: Option<String>,
     gate: Gate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration_gate: Option<Gate>,
+}
+
+impl State {
+    fn registration_gate(&mut self) -> &mut Gate {
+        // Older state shared one gate. Preserve its deadline until the
+        // publisher has observed that it is safe to send another request.
+        self.registration_gate.get_or_insert_with(|| Gate {
+            failures: self.gate.failures,
+            not_before_ms: self.gate.not_before_ms,
+            halted: self.gate.halted,
+            ..Gate::default()
+        })
+    }
+
+    fn reserve_upload(&mut self, now: u64) {
+        // The upload loop calls this only after the existing gate is ready.
+        // Future report deadlines should not delay an explicit registration.
+        self.registration_gate.get_or_insert_with(Gate::default);
+        self.gate.reserve_attempt(now);
+    }
 }
 impl fmt::Debug for State {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -167,6 +189,7 @@ fn register_inner(
             syslog_reason: "not configured".into(),
             syslog_token: None,
             gate: Gate::default(),
+            registration_gate: None,
         }
     };
     if state.device_secret.is_some() && !refresh {
@@ -178,15 +201,16 @@ fn register_inner(
     if name.is_empty() || name.len() > 255 || code.trim().is_empty() || code.len() > 4096 {
         bail!("invalid registration input");
     }
-    if state.gate.not_before_ms > wall_ms() {
+    let gate = state.registration_gate();
+    if gate.not_before_ms > wall_ms() {
         bail!(
             "registration cooldown active; retry in {} seconds",
-            remaining(&state.gate).as_secs()
+            remaining(gate).as_secs()
         );
     }
-    state.gate.halted = false;
+    gate.halted = false;
     // Store enrolment identity and reserve a slot BEFORE making a potentially ambiguous request.
-    state.gate.reserve_attempt(wall_ms());
+    gate.reserve_attempt(wall_ms());
     write_state(dir, &state)?;
     let code = code.trim();
     let body = serde_json::to_vec(&serde_json::json!({
@@ -205,7 +229,7 @@ fn register_inner(
     let mut response = match result {
         Ok(response) => response,
         Err(_) => {
-            state.gate.failure(wall_ms(), None);
+            state.registration_gate().failure(wall_ms(), None);
             write_state(dir, &state)?;
             bail!(
                 "registration transport failed; credentials and code were not logged; retry only after cooldown"
@@ -213,7 +237,7 @@ fn register_inner(
         }
     };
     let status = response.status().as_u16();
-    let outcome = state.gate.status(
+    let outcome = state.registration_gate().status(
         status,
         response
             .headers()
@@ -234,6 +258,7 @@ fn register_inner(
     let json: serde_json::Value = serde_json::from_slice(&response_body)?;
     if json.get("registration_id").and_then(|v| v.as_str()) != Some(state.registration_id.as_str())
     {
+        state.registration_gate().halted = true;
         state.gate.halted = true;
         write_state(dir, &state)?;
         bail!(
@@ -263,6 +288,7 @@ fn register_inner(
         .as_deref()
         .is_some_and(|expected| expected != hash)
     {
+        state.registration_gate().halted = true;
         state.gate.halted = true;
         write_state(dir, &state)?;
         bail!("registration changed existing host identity; refusing replacement");
@@ -273,6 +299,7 @@ fn register_inner(
         .map(str::to_owned);
     state.device_hash = Some(hash.into());
     state.device_secret = Some(secret.into());
+    state.gate.halted = false;
     write_state(dir, &state)?;
     println!("Lens registered. Reporting services remain stopped until explicitly enabled.");
     Ok(())
@@ -404,7 +431,7 @@ pub fn run(dir: PathBuf, pipe: PathBuf) -> Result<()> {
                 wait(&stop, Duration::from_millis(200));
                 continue;
             }
-            state.gate.reserve_attempt(wall_ms());
+            state.reserve_upload(wall_ms());
             write_state(&dir, &state)?;
             let body = encode_batch(&batch);
             let outcome = send_upload(
@@ -665,8 +692,59 @@ mod tests {
             syslog_reason: "fixture".into(),
             syslog_token: None,
             gate: Gate::default(),
+            registration_gate: None,
         }
     }
+
+    #[test]
+    fn first_registration_after_upgrade_respects_a_legacy_cooldown() {
+        let dir = Directory::new();
+        let mut legacy = state();
+        legacy.gate.reserve_attempt(wall_ms());
+        write_state(&dir.0, &legacy).unwrap();
+
+        let result = authenticated_refresh(&dir.0, &legacy.server_url, "fixture", "opaque");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .starts_with("registration cooldown active")
+        );
+        let mut saved = read_state(&dir.0).unwrap();
+        assert!(saved.registration_gate.is_none());
+        assert_eq!(saved.gate.not_before_ms, legacy.gate.not_before_ms);
+        saved.gate.observe_interval(Some("14400"));
+        assert_eq!(saved.registration_gate().interval_ms(), 60_000);
+    }
+
+    #[test]
+    fn report_cadence_and_registration_retry_after_remain_independent_on_disk() {
+        let dir = Directory::new();
+        let now = wall_ms();
+        let mut value = state();
+        value.gate.observe_interval(Some("14400"));
+        // The first upload after reading legacy state begins once its gate is ready.
+        value.reserve_upload(now);
+        value.gate.success(now);
+        write_state(&dir.0, &value).unwrap();
+
+        let mut value = read_state(&dir.0).unwrap();
+        assert!(!value.gate.ready(now + 1));
+        assert!(value.registration_gate().ready(now + 1));
+
+        let retry = value.registration_gate();
+        retry.reserve_attempt(now);
+        assert_eq!(retry.status(429, Some("7200"), None, now), Outcome::Retry);
+        let retry_at = retry.not_before_ms;
+        value.gate.success(now + 1);
+        write_state(&dir.0, &value).unwrap();
+
+        let mut value = read_state(&dir.0).unwrap();
+        assert_eq!(value.registration_gate().not_before_ms, retry_at);
+        assert!(!value.registration_gate().ready(now + 7_200_000 - 1));
+        assert!(!value.gate.ready(now + 14_400_000 - 1));
+    }
+
     #[test]
     fn cooldown_and_halt_survive_disk_roundtrip_and_secrets_are_redacted() {
         let dir = Directory::new();
