@@ -5,6 +5,12 @@ versioning once the first public release is tagged.
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-11-30
+
+### Fixed
+- Allow explicit registration refresh independently of the regular reporting schedule.
+  Preserve registration cooldowns and server retry deadlines across restarts.
+
 ## [0.3.12] - 2026-11-27
 
 ### Added
