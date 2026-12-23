@@ -120,6 +120,11 @@ inventory pass; these are short-window samples, not minute averages. Cumulative 
 their existing Lens meanings. Brief processes/containers between samples can be missed.
 
 Each report is at most 256 KiB. Arrays/strings are bounded; truncation is labelled partial coverage.
+When a report is too large, Lens keeps up to 64 KiB of running libvirt observations while
+it shortens other lists. If the running VM list exceeds that allowance, Lens drops optional
+VM resource measurements first. The collector can still shorten the list if the remaining
+identities exceed the allowance or the report cannot fit otherwise.
+
 Process identity includes boot and kernel start ticks, not PID alone. Containers keep runtime IDs.
 Unknown/inaccessible observations do not prove absence. All future snapshot fields remain data.
 
