@@ -5,6 +5,10 @@ versioning once the first public release is tagged.
 
 ## [Unreleased]
 
+### Fixed
+- Keep running libvirt guests visible when large reports need to trim other lists.
+  Very large VM inventories can still be incomplete.
+
 ## [0.3.13] - 2026-11-30
 
 ### Fixed

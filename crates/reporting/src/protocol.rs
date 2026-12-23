@@ -108,7 +108,7 @@ impl Report {
             if serde_json::to_vec(&report)?.len() <= MAX_REPORT_BYTES {
                 return Ok(report);
             }
-            let reduced = reduce_arrays(&mut report.snapshot);
+            let reduced = reduce_snapshot(&mut report.snapshot)?;
             if !reduced {
                 bail!("scalar snapshot exceeds reporting limit");
             }
@@ -117,6 +117,51 @@ impl Report {
             }
         }
     }
+}
+
+// A long process list shouldn't hide running guests at the end of the VM list.
+// Reserve at most a quarter of the existing byte budget for those observations.
+// Other rows still shrink normally and the report stays marked partial.
+fn reduce_snapshot(snapshot: &mut Value) -> Result<bool> {
+    let Some(rows) = snapshot.get_mut("containers").and_then(Value::as_array_mut) else {
+        return Ok(reduce_arrays(snapshot));
+    };
+    let running_vm = |row: &Value| row["runtime"] == "libvirt" && row["state"] == "running";
+    let live: Vec<_> = rows.iter().filter(|row| running_vm(row)).collect();
+    if live.is_empty() {
+        return Ok(reduce_arrays(snapshot));
+    }
+    if serde_json::to_vec(&live)?.len() > MAX_REPORT_BYTES / 4 {
+        // Recheck the byte limit after removing optional measurements. If
+        // identities alone exceed the allowance, use the normal size fallback.
+        let mut compacted = false;
+        for row in rows.iter_mut().filter(|row| running_vm(row)) {
+            if let Some(fields) = row.as_object_mut() {
+                compacted |= fields.remove("resources").is_some();
+            }
+        }
+        return Ok(compacted || reduce_arrays(snapshot));
+    }
+
+    // Keep the original order, halving only the non-VM part of the list.
+    let other_count = rows.len() - live.len();
+    let mut remaining = other_count / 2;
+    rows.retain_mut(|row| {
+        if running_vm(row) {
+            return true;
+        }
+        if remaining == 0 {
+            return false;
+        }
+        remaining -= 1;
+        reduce_arrays(row);
+        true
+    });
+    let inventory = std::mem::take(rows);
+    let shrank = reduce_arrays(snapshot);
+    snapshot["containers"] = Value::Array(inventory);
+    // Even a snapshot consisting entirely of VMs must make progress.
+    Ok(shrank || other_count > 0 || reduce_arrays(&mut snapshot["containers"]))
 }
 
 fn reduce_arrays(value: &mut Value) -> bool {
@@ -249,6 +294,73 @@ mod tests {
         report.expires_at_ms += 1;
         assert!(report.validate(1000).is_err());
     }
+    #[test]
+    fn oversized_reports_keep_running_libvirt_guests_even_at_the_end() {
+        let mut snapshot = lens_model::Snapshot::empty("fixture");
+        snapshot.collection_warnings = vec!["x".repeat(7000); 400];
+        let mut vm: lens_model::Container = serde_json::from_value(serde_json::json!({
+            "runtime":"libvirt", "id":"12345678-1234-4abc-8def-123456789abc",
+            "name":"li-1234567812344abc8def1234", "state":"running",
+            "status":"running", "image":"", "created":"", "ports":""
+        }))
+        .expect("typed libvirt row");
+        let expected = vm.clone();
+        vm.name = "some-other-workload".into();
+        vm.runtime = "docker".into();
+        snapshot.containers = vec![vm; 32];
+        snapshot.containers.push(expected.clone());
+
+        let report = Report::from_snapshot(
+            snapshot,
+            "00000000-0000-4000-8000-000000000001",
+            "boot",
+            1,
+            1000,
+        )
+        .expect("bounded report");
+        assert!(serde_json::to_vec(&report).unwrap().len() <= MAX_REPORT_BYTES);
+        assert_eq!(report.coverage["containers"], "partial");
+        let rows: Vec<lens_model::Container> =
+            serde_json::from_value(report.snapshot["containers"].clone()).unwrap();
+        assert_eq!(rows.last(), Some(&expected));
+    }
+
+    #[test]
+    fn large_vm_rows_drop_optional_metrics_before_identity() {
+        let vm = serde_json::json!({
+            "runtime":"libvirt","id":"one","name":"test-vm","state":"running",
+            "resources":{"mounts":vec!["a".repeat(4096); 20]}
+        });
+        let mut snapshot = serde_json::json!({
+            "containers":[vm, {"runtime":"docker"}, {"runtime":"docker"}],
+            "processes":[1,2,3,4]
+        });
+        assert!(reduce_snapshot(&mut snapshot).unwrap());
+        assert_eq!(snapshot["containers"][0]["id"], "one");
+        assert!(snapshot["containers"][0].get("resources").is_none());
+        assert_eq!(snapshot["containers"].as_array().unwrap().len(), 3);
+        assert!(reduce_snapshot(&mut snapshot).unwrap());
+        assert_eq!(snapshot["processes"], serde_json::json!([1, 2]));
+        assert_eq!(
+            snapshot["containers"],
+            serde_json::json!([
+                {"runtime":"libvirt","id":"one","name":"test-vm","state":"running"},
+                {"runtime":"docker"}
+            ])
+        );
+    }
+
+    #[test]
+    fn vm_inventory_alone_can_always_shrink() {
+        let vm = serde_json::json!({"runtime":"libvirt","state":"running","name":"a".repeat(4096)});
+        let mut snapshot = serde_json::json!({"containers": vec![vm; 128]});
+        for expected in [64, 32, 16, 8, 4, 2, 1, 0] {
+            assert!(reduce_snapshot(&mut snapshot).unwrap());
+            assert_eq!(snapshot["containers"].as_array().unwrap().len(), expected);
+        }
+        assert!(!reduce_snapshot(&mut snapshot).unwrap());
+    }
+
     #[test]
     fn truncation_is_bounded_and_never_claims_complete_coverage() {
         let mut snapshot = lens_model::Snapshot::empty("fixture");
